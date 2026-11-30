@@ -27,6 +27,27 @@ SUSPENDED=$RUN/suspended
 OPENFORTIVPN=$BASE/bin/openfortivpn
 DNS_KEY=State:/Network/Service/openfortibar/DNS
 
+openfortivpn_running() { pgrep -qx openfortivpn }
+
+# Corta openfortivpn con SIGKILL (sin logout: la sesión sigue válida en el servidor) y cierra su pppd.
+kill_tunnel() {
+  local ofv=($(pgrep -x openfortivpn)) ppp=() p
+  for p in $ofv; do ppp+=($(pgrep -P $p -x pppd)); done
+  (( ${#ofv} )) && kill -KILL $ofv 2>/dev/null
+  (( ${#ppp} )) && kill -TERM $ppp 2>/dev/null
+}
+
+# Tras un SIGKILL openfortivpn no limpia la ruta al gateway por el router de entonces; si la Mac cambió
+# de red, esa ruta vieja impediría reconectar.
+clear_gateway_route() {
+  local host=$(conf_value host $1) ip
+  [[ -n $host ]] || return
+  for ip in $(dscacheutil -q host -a name $host | awk '/^ip_address/ { print $2 }'); do
+    route -n get -host $ip 2>/dev/null | grep -q 'interface: ppp' && continue
+    route -n delete -host $ip >/dev/null 2>&1
+  done
+}
+
 runner_alive() { [[ -f $PIDFILE ]] && kill -0 $(<$PIDFILE) 2>/dev/null }
 
 nameservers() { awk '/^nameserver/ { print $2 }' /etc/resolv.conf }
@@ -92,7 +113,15 @@ filter_log() {
       DEBUG:*Cookie:\ SVPNCOOKIE=*)
         ( umask 077; print -rn -- "${line#*Cookie: }" > $SESSION.tmp && mv -f $SESSION.tmp $SESSION ) ;;
       DEBUG:*) ;;
-      *) print -r -- "$line" >> $LOG ;;
+      *)
+        print -r -- "$line" >> $LOG
+        # El túnel se cayó solo (red caída, cambio de Wi-Fi, servidor): tras esta línea openfortivpn
+        # vuelve a conectarse SOLO para hacer logout y matar la sesión. Se corta antes con SIGKILL para
+        # poder reconectar con la misma cookie. Al desconectar a mano $SESSION ya no existe y sí hace logout.
+        if [[ $line == *"Closed connection to gateway."* && -f $SESSION ]]; then
+          kill_tunnel
+          print "INFO:   Conexión perdida; la sesión se conserva para reconectar sin volver a iniciar sesión." >> $LOG
+        fi ;;
     esac
   done
 }
@@ -106,6 +135,7 @@ run_tunnel() {
   local conf=$1 mode=$2
   trap '' HUP
   dns_clear
+  clear_gateway_route $conf
   local before=($(nameservers))
   local tmpdir=$(build_ca $conf)
   local mark=$(wc -l < $LOG)
@@ -146,7 +176,6 @@ run_tunnel() {
   rm -f $PIDFILE
 }
 
-openfortivpn_running() { pgrep -qx openfortivpn }
 
 # Copia los perfiles del usuario (~/.openforti/profiles) a la carpeta protegida, sin contraseña.
 # Como openfortivpn corre como root, solo se aceptan opciones conocidas e inofensivas: nada que
@@ -209,10 +238,7 @@ case $1 in
     # pppd se cierra solo al perder su pty (y se le avisa igual); las rutas de ppp0 desaparecen con la interfaz.
     [[ -f $SESSION ]] && openfortivpn_running || { print -u2 "No hay una sesión activa para pausar."; exit 4 }
     touch $SUSPENDED
-    ofv=($(pgrep -x openfortivpn)) ppp=()
-    for p in $ofv; do ppp+=($(pgrep -P $p -x pppd)); done
-    kill -KILL $ofv 2>/dev/null
-    (( ${#ppp} )) && kill -TERM $ppp 2>/dev/null
+    kill_tunnel
     for i in {1..20}; do runner_alive || break; sleep 0.1; done
     exit 0
     ;;

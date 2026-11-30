@@ -1,5 +1,13 @@
 # Cambios
 
+## [1.9.1] - 2026-11-30
+
+### Corregido
+- **La sesión ya no se pierde cuando la conexión se corta sola** (Wi-Fi que se cae, cambio de red, la Mac se suspende antes de avisar). Antes, openfortivpn cerraba la sesión en el servidor al caerse el túnel y la app reconectaba con un login nuevo, abriendo el navegador. Ahora el helper corta openfortivpn antes de ese logout y la reconexión usa la misma sesión.
+- **Una reconexión automática nunca abre el navegador.** Si el servidor ya no acepta la sesión, la app avisa y espera a que pulses Conectar.
+- Al reconectar se borra la ruta vieja al gateway que quedaba tras un corte, para que conecte aunque hayas cambiado de red.
+- Más intentos de reconexión (hasta ~25 min) ya que no molestan.
+
 ## [1.9.0] - 2026-11-24
 
 ### Agregado

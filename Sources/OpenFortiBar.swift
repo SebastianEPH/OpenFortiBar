@@ -474,7 +474,7 @@ final class VPNController: ObservableObject {
     /// Intento de reconexión automática en curso (0 = ninguno) y cuándo se lanza el siguiente.
     @Published private(set) var reconnectAttempt = 0
     @Published private(set) var reconnectAt: Date?
-    static let reconnectDelays: [TimeInterval] = [3, 10, 20, 30, 60]
+    static let reconnectDelays: [TimeInterval] = [3, 5, 10, 15, 20, 30, 30, 60, 60, 60, 120, 120, 300, 300]
 
     var logURL: URL { Helper.logURL }
     private var reconnectWork: DispatchWorkItem?
@@ -483,6 +483,8 @@ final class VPNController: ObservableObject {
     private var sleepWatcher: SleepWatcher?
     /// El túnel se pausó antes de suspender y se reanudará con la misma sesión al despertar.
     @Published private(set) var pausedForSleep = false
+    /// El login SAML en curso lo pidió el usuario (botón Conectar): solo entonces se abre el navegador.
+    private var userInitiatedLogin = false
 
     private var starting = false
     private var stopping = false
@@ -533,9 +535,10 @@ final class VPNController: ObservableObject {
         }
     }
 
-    func connect(auto: Bool = false) {
+    func connect() {
         guard let profile = selected, state == .disconnected else { return }
-        if !auto { cancelReconnect() }
+        cancelReconnect()
+        userInitiatedLogin = true
         guard Helper.isInstalled else {
             lastError = "Primero instala el helper (ver aviso arriba)."
             return
@@ -597,7 +600,9 @@ final class VPNController: ObservableObject {
             } else {
                 if loginURL == nil, let url = Self.authenticateURL(in: log) {
                     loginURL = url
-                    Browser.openLogin(url)
+                    // Solo se abre el navegador cuando el usuario pidió conectar, nunca en una reconexión.
+                    if userInitiatedLogin { Browser.openLogin(url) }
+                    userInitiatedLogin = false
                 }
                 state = stopping ? .disconnecting : (loginURL != nil ? .waitingLogin : .connecting)
             }
@@ -653,7 +658,8 @@ final class VPNController: ObservableObject {
         reconnectWork = nil
         reconnectAt = nil
         guard state == .disconnected else { return }
-        if pausedForSleep { resumeSession() } else { connect(auto: true) }
+        // Siempre con la sesión guardada: una reconexión automática nunca abre el navegador.
+        resumeSession()
     }
 
     func cancelReconnect() {
@@ -686,11 +692,15 @@ final class VPNController: ObservableObject {
             guard let self else { return }
             self.starting = false
             if error != nil {
-                // No hay sesión guardada (el servidor la cerró o la rechazó): login normal.
+                // No hay sesión guardada (el servidor la cerró o la rechazó). No se abre el navegador
+                // por sorpresa: se avisa y el usuario decide cuándo pulsar Conectar.
+                self.reconnectWork?.cancel()
+                self.reconnectWork = nil
+                self.reconnectAt = nil
+                self.reconnectAttempt = 0
                 self.pausedForSleep = false
                 self.state = .disconnected
-                self.connect(auto: true)
-                self.lastError = "La sesión expiró en el servidor; inicia sesión de nuevo en el navegador."
+                self.lastError = "La sesión expiró en el servidor; pulsa Conectar para iniciar sesión."
             } else {
                 self.startRequestedAt = Date()
             }
