@@ -19,25 +19,61 @@ enum Helper {
 
     static var isInstalled: Bool { FileManager.default.isExecutableFile(atPath: executable.path) }
 
-    /// Ejecuta install-helper.sh con la ventana de contraseña de macOS (copia los perfiles a la carpeta protegida).
+    /// Ejecuta install-helper.sh como root pidiendo Touch ID (sudo con pam_tid) y, si la Mac no tiene huella
+    /// o no está activada para sudo, la contraseña de macOS en una ventana. Un solo aviso.
     @MainActor static func applyProfiles(completion: @escaping @MainActor (String?) -> Void) {
         guard let script = Bundle.main.url(forResource: "install-helper", withExtension: "sh") else {
             return completion("no se encontró install-helper.sh")
         }
-        let command = "'\(script.path)' '\(NSUserName())'"
-        let source = "do shell script \"\(command.replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
         DispatchQueue.global().async {
-            var error: NSDictionary?
-            NSAppleScript(source: source)?.executeAndReturnError(&error)
-            let message = error.map { ($0[NSAppleScript.errorMessage] as? String) ?? "error desconocido" }
+            let message = runWithTouchID(script.path) ?? "no se pudo ejecutar sudo"
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(message) } }
         }
+    }
+
+    /// Activa Touch ID para sudo (/etc/pam.d/sudo_local, que sobrevive a las actualizaciones de macOS) si la Mac
+    /// tiene lector de huella. Lo hace install-helper.sh la primera vez, ya como root.
+    static var touchIDAvailable: Bool {
+        let context = LAContext()
+        return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+    }
+
+    /// sudo -A: pam_tid muestra la huella; si no hay, sudo pide la contraseña con un askpass (ventana de macOS).
+    /// Devuelve nil si salió bien, el error si falló, o .none (nil externo) si sudo no se pudo usar.
+    private static func runWithTouchID(_ script: String) -> String?? {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("openfortibar-askpass-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let askpass = dir.appendingPathComponent("askpass")
+        let body = """
+        #!/bin/zsh
+        /usr/bin/osascript -e 'text returned of (display dialog "OpenForti Bar necesita tu contraseña de macOS para instalar el helper." default answer "" with hidden answer with title "OpenForti Bar" with icon caution buttons {"Cancelar", "Aceptar"} default button "Aceptar" cancel button "Cancelar")'
+        """
+        guard (try? body.write(to: askpass, atomically: true, encoding: .utf8)) != nil,
+              (try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: askpass.path)) != nil
+        else { return .some("no se pudo preparar la autorización") }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = ["-A", "-k", "-p", "", script, NSUserName()] + (touchIDAvailable ? ["--touchid"] : [])
+        var env = ProcessInfo.processInfo.environment
+        env["SUDO_ASKPASS"] = askpass.path
+        process.environment = env
+        let stderr = Pipe()
+        process.standardError = stderr
+        process.standardOutput = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return .some("no se pudo ejecutar sudo") }
+        process.waitUntilExit()
+        if process.terminationStatus == 0 { return .some(nil) }
+        let message = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return .some(message.contains("password") || message.isEmpty ? "cancelado" : message)
     }
 
     /// Pide Touch ID (o la contraseña de tu Mac si no hay huella) y copia los perfiles con "vpn-helper import",
     /// que corre sin contraseña de sudo. Si el helper instalado es antiguo y no lo admite, lo reinstala
     /// una vez con la ventana de administrador de macOS.
     @MainActor static func importProfiles(completion: @escaping @MainActor (String?) -> Void) {
+        if isOutdated || !isInstalled { return applyProfiles(completion: completion) } // un solo aviso
         let context = LAContext()
         context.localizedCancelTitle = "Cancelar"
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "aplicar los cambios de la conexión") { ok, error in

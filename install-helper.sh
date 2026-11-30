@@ -55,5 +55,16 @@ visudo -cf $SUDOERS >/dev/null
 install -o root -g wheel -m 440 $SUDOERS /etc/sudoers.d/openfortibar
 rm -f $SUDOERS
 
+# Touch ID para sudo (la app lo pide solo si la Mac tiene lector de huella): así las próximas
+# actualizaciones del helper piden la huella en lugar de la contraseña.
+if [[ $2 == --touchid ]] && ! grep -q '^[^#]*pam_tid.so' /etc/pam.d/sudo_local 2>/dev/null; then
+  if [[ -f /etc/pam.d/sudo_local ]]; then
+    print "auth       sufficient     pam_tid.so" >> /etc/pam.d/sudo_local
+  else
+    print "# sudo_local: Touch ID para sudo (agregado por OpenForti Bar)\nauth       sufficient     pam_tid.so" > /etc/pam.d/sudo_local
+    chmod 444 /etc/pam.d/sudo_local
+  fi
+fi
+
 print "Helper instalado en $BASE"
 ls $BASE/profiles
