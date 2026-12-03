@@ -3,7 +3,9 @@ import Combine
 import Darwin
 import IOKit.pwr_mgt
 import LocalAuthentication
+import Network
 import SwiftUI
+import UserNotifications
 
 // MARK: - Helper root (instalado con install-helper.sh)
 
@@ -186,7 +188,7 @@ enum ConfigDir {
 @MainActor
 enum Backup {
     /// Preferencias de la app que se guardan en el backup.
-    static let keys = ["icon", "profileIcons", "dimWhenDisconnected", "showLogs", "logsExpanded", "autoCheckUpdates", "profile", "browser", "browserProfile", "browserAskIfClosed", "autoReconnect", "preventSleep", "notchEnabled", "notchIdle"]
+    static let keys = ["icon", "profileIcons", "dimWhenDisconnected", "showLogs", "logsExpanded", "autoCheckUpdates", "profile", "browser", "browserProfile", "browserAskIfClosed", "autoReconnect", "preventSleep", "notchEnabled", "notchIdle", "notifyErrors", "loginOnExpiry", "loginHints", "closeLoginTab"]
 
     private static func ditto(_ args: [String]) -> Bool {
         let p = Process()
@@ -506,7 +508,16 @@ final class VPNController: ObservableObject {
     @Published private(set) var interface: String?
     @Published private(set) var address: String?
     @Published private(set) var connectedSince: Date?
-    @Published private(set) var lastError: String?
+    @Published private(set) var lastError: String? {
+        didSet { if let lastError, lastError != oldValue { History.event("error: \(lastError)") } }
+    }
+    /// La sesión del servidor expiró: hay que iniciar sesión de nuevo (el botón dice «Iniciar sesión»).
+    @Published private(set) var sessionExpired = false
+    /// Líneas del log del helper ya copiadas al historial (-1: aún no leído).
+    private var logLineCount = -1
+    private var logSize = 0
+    /// Se avisó un problema con una notificación: al volver a conectar se avisa también.
+    private var notifiedProblem = false
     /// Intento de reconexión automática en curso (0 = ninguno) y cuándo se lanza el siguiente.
     @Published private(set) var reconnectAttempt = 0
     @Published private(set) var reconnectAt: Date?
@@ -575,6 +586,8 @@ final class VPNController: ObservableObject {
         guard let profile = selected, state == .disconnected else { return }
         cancelReconnect()
         userInitiatedLogin = true
+        sessionExpired = false
+        Notifier.shared.clear()
         guard Helper.isInstalled else {
             lastError = "Primero instala el helper (ver aviso arriba)."
             return
@@ -583,17 +596,89 @@ final class VPNController: ObservableObject {
         loginURL = nil
         starting = true
         state = .connecting
-        Helper.run(["start", profile.id]) { [weak self] error in
+        History.separator("Conectar: \(profile.name) (\(profile.host))")
+        // La app atiende la vuelta del login (127.0.0.1:8020) para mostrar su página y cerrar la pestaña;
+        // openfortivpn escucha entonces en otro puerto. Un helper antiguo no lo admite: usa el 8020 él mismo.
+        let launch: @MainActor (Bool) -> Void = { [weak self] relay in
             guard let self else { return }
-            self.starting = false
-            if let error { self.lastError = error } else { self.startRequestedAt = Date() }
-            self.poll()
+            guard !self.stopping else { self.starting = false; return }
+            Helper.run(["start", profile.id] + (relay ? [String(LoginRelay.helperPort)] : [])) { [weak self] error in
+                guard let self else { return }
+                self.starting = false
+                if let error {
+                    self.lastError = error
+                    self.notify("No se pudo conectar la VPN", error)
+                } else {
+                    self.startRequestedAt = Date()
+                    self.logLineCount = 0 // el helper vació el log
+                    self.logSize = 0
+                }
+                self.poll()
+            }
         }
+        if Helper.isOutdated { launch(false) } else { LoginRelay.shared.start(launch) }
+    }
+
+    /// Notificación del sistema; se recuerda para avisar también cuando vuelva a conectar.
+    private func notify(_ title: String, _ body: String, login: Bool = false) {
+        notifiedProblem = true
+        Notifier.shared.post(title, body, login: login)
+    }
+
+    /// El servidor ya no acepta la sesión guardada: se deja de reintentar y se pide iniciar sesión.
+    private func handleSessionExpired() {
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        reconnectAt = nil
+        reconnectAttempt = 0
+        pausedForSleep = false
+        sessionExpired = true
+        lastError = "Tu sesión de la VPN expiró. Inicia sesión de nuevo."
+        if UserDefaults.standard.bool(forKey: "loginOnExpiry") {
+            notify("La sesión de la VPN expiró", "Abriendo el inicio de sesión en el navegador…")
+            connect()
+        } else {
+            notify("La sesión de la VPN expiró", "Pulsa «Iniciar sesión» para volver a conectar.", login: true)
+        }
+    }
+
+    /// Abre el login en el navegador, entrando directo con la cuenta de Microsoft configurada (si hay).
+    private func openLogin(_ url: URL, ask: Bool) {
+        let profile = selected?.id
+        Task { @MainActor in
+            let target = await LoginHint.resolve(url, profile: profile)
+            if ask { Browser.openLogin(target) } else { Browser.open(target) }
+        }
+    }
+
+    /// Copia al historial (~/.openforti/logs) las líneas nuevas del log del helper.
+    private func recordHistory(_ log: String) {
+        let size = log.utf8.count
+        var lines = log.split(separator: "\n", omittingEmptySubsequences: false)
+        lines.removeLast() // vacía o a medio escribir
+        if logLineCount < 0 {
+            logLineCount = lines.count // al abrir la app no se duplica lo anterior
+        } else {
+            if size < logSize || lines.count < logLineCount { logLineCount = 0 } // log vaciado (conexión nueva)
+            if lines.count > logLineCount { History.vpn(Array(lines[logLineCount...])) }
+            logLineCount = lines.count
+        }
+        logSize = size
+    }
+
+    /// Tras reanudar con la sesión guardada, el helper (o openfortivpn) dejó constancia de que el servidor la rechazó.
+    private static func sessionExpired(in log: String) -> Bool {
+        guard let resume = log.range(of: "Reconectando con la sesión guardada", options: .backwards) else { return false }
+        let after = log[resume.upperBound...]
+        return after.contains("La sesión expiró en el servidor") || after.contains("Could not authenticate")
+            || after.contains("Logged out.")
     }
 
     /// Cierra el túnel, incluido uno abierto fuera de la app (p. ej. `openforti-cli` en Terminal).
     func disconnect() {
+        History.event("desconectar (pulsado en la app)")
         cancelReconnect()
+        sessionExpired = false
         lastError = nil
         stopping = true
         state = .disconnecting
@@ -617,18 +702,28 @@ final class VPNController: ObservableObject {
     }
 
     func reopenLogin() {
-        if let loginURL { Browser.open(loginURL) }
+        if let loginURL { openLogin(loginURL, ask: false) }
     }
 
     func poll() {
         let log = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+        recordHistory(log)
+        var expired = false
         logTail = log.split(separator: "\n", omittingEmptySubsequences: false).suffix(300).joined(separator: "\n")
         let wasActive = [.waitingLogin, .connecting, .connected].contains(state)
 
         if Self.pgrep("-f", Helper.openfortivpn.path) {
             startRequestedAt = nil
             if log.contains("Tunnel is up and running") {
-                if connectedSince == nil { connectedSince = Date() }
+                if connectedSince == nil {
+                    connectedSince = Date()
+                    History.event("conectado")
+                    if notifiedProblem {
+                        notifiedProblem = false
+                        Notifier.shared.post("VPN conectada de nuevo", selected.map { "Conexión: \($0.name)" } ?? "")
+                    }
+                }
+                sessionExpired = false
                 reconnectAttempt = 0
                 pausedForSleep = false
                 (interface, address) = Self.pppAddress() ?? (nil, nil)
@@ -637,7 +732,7 @@ final class VPNController: ObservableObject {
                 if loginURL == nil, let url = Self.authenticateURL(in: log) {
                     loginURL = url
                     // Solo se abre el navegador cuando el usuario pidió conectar, nunca en una reconexión.
-                    if userInitiatedLogin { Browser.openLogin(url) }
+                    if userInitiatedLogin { openLogin(url, ask: true) }
                     userInitiatedLogin = false
                 }
                 state = stopping ? .disconnecting : (loginURL != nil ? .waitingLogin : .connecting)
@@ -649,13 +744,28 @@ final class VPNController: ObservableObject {
         } else {
             if wasActive && !stopping && pausedForSleep && reconnectAttempt == 0 {
                 // Túnel pausado a propósito antes de suspender: sin error; se reanuda al despertar.
+            } else if wasActive && !stopping && Self.sessionExpired(in: log) {
+                expired = true
             } else if wasActive && !stopping {
+                let wasConnected = state == .connected, wasRetrying = reconnectAttempt > 0
                 let lastErrorLine = log.split(separator: "\n").last { $0.hasPrefix("ERROR:") }
-                lastError = lastErrorLine.map { String($0.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
-                    ?? (state == .connected ? "Se perdió la conexión." : "No se pudo conectar.")
+                let error = lastErrorLine.map { String($0.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
+                    ?? (wasConnected ? "Se perdió la conexión." : "No se pudo conectar.")
+                lastError = error
                 // Reconecta si se cortó estando conectada o si falló un intento automático.
-                if state == .connected || reconnectAttempt > 0 { scheduleReconnect() }
-                if pausedForSleep && reconnectWork != nil { lastError = nil }
+                if wasConnected || wasRetrying { scheduleReconnect() }
+                let auto = UserDefaults.standard.object(forKey: "autoReconnect") as? Bool ?? true
+                if pausedForSleep && reconnectWork != nil {
+                    lastError = nil
+                } else if !wasConnected && !wasRetrying {
+                    notify("No se pudo conectar la VPN", error)
+                } else if !auto {
+                    notify("Se perdió la conexión VPN", error)
+                } else if reconnectAttempt == 0 {
+                    notify("No se pudo reconectar la VPN", lastError ?? error)
+                } else if reconnectAttempt == 3 {
+                    notify("La VPN se cortó y no logra reconectar", "\(error) Sigo intentando…")
+                }
             }
             stopping = false
             startRequestedAt = nil
@@ -663,6 +773,10 @@ final class VPNController: ObservableObject {
             interface = nil
             address = nil
             state = Self.pgrep("-x", "openfortivpn") ? .external : .disconnected
+            if expired { handleSessionExpired() }
+        }
+        if LoginRelay.shared.isRunning && !starting && [.connected, .disconnected, .external].contains(state) {
+            LoginRelay.shared.stop()
         }
         StatusItemTooltip.set("OpenForti Bar — \(statusTitle)")
         updateSleepAssertion()
@@ -727,16 +841,14 @@ final class VPNController: ObservableObject {
         Helper.run(["resume"]) { [weak self] error in
             guard let self else { return }
             self.starting = false
-            if error != nil {
-                // No hay sesión guardada (el servidor la cerró o la rechazó). No se abre el navegador
-                // por sorpresa: se avisa y el usuario decide cuándo pulsar Conectar.
-                self.reconnectWork?.cancel()
-                self.reconnectWork = nil
-                self.reconnectAt = nil
-                self.reconnectAttempt = 0
-                self.pausedForSleep = false
+            if let error, error.contains("sesión guardada") {
+                // No hay sesión guardada (el servidor la cerró o la rechazó): se pide iniciar sesión.
                 self.state = .disconnected
-                self.lastError = "La sesión expiró en el servidor; pulsa Conectar para iniciar sesión."
+                self.handleSessionExpired()
+            } else if let error {
+                self.state = .disconnected
+                self.lastError = error
+                if self.reconnectAttempt > 0 { self.scheduleReconnect() }
             } else {
                 self.startRequestedAt = Date()
             }
@@ -1015,8 +1127,13 @@ struct SettingsView: View {
     @AppStorage("preventSleep") private var preventSleep = false
     @AppStorage("notchEnabled") private var notchEnabled = true
     @AppStorage("notchIdle") private var notchIdle = true
+    @AppStorage("notifyErrors") private var notifyErrors = true
+    @AppStorage("loginOnExpiry") private var loginOnExpiry = false
+    @AppStorage("loginHints") private var loginHints = "{}"
+    @AppStorage("closeLoginTab") private var closeLoginTab = true
     @ObservedObject var ui: UIState
     @ObservedObject var updater: Updater
+    @ObservedObject private var notifier = Notifier.shared
 
     private var updateRow: some View {
         HStack(spacing: 8) {
@@ -1083,6 +1200,18 @@ struct SettingsView: View {
         }
     }
 
+    private func hintBinding(_ id: String) -> Binding<String> {
+        Binding(
+            get: { AppIcon.decode(loginHints)[id] ?? "" },
+            set: { value in
+                var map = AppIcon.decode(loginHints)
+                let value = value.trimmingCharacters(in: .whitespaces)
+                map[id] = value.isEmpty ? nil : value
+                loginHints = AppIcon.encode(map)
+            }
+        )
+    }
+
     private func profileBinding(_ id: String) -> Binding<String> {
         Binding(
             get: { AppIcon.decode(profileIcons)[id] ?? "" },
@@ -1140,6 +1269,34 @@ struct SettingsView: View {
         Toggle("Mostrar logs en el panel", isOn: $showLogs)
 
         Divider()
+        Text("Avisos y errores").font(.subheadline.bold())
+        Toggle("Notificarme si no conecta, se corta o expira la sesión", isOn: $notifyErrors)
+        if notifyErrors && !notifier.authorized {
+            Label("macOS tiene desactivados los avisos de OpenForti Bar: llegan sin el botón «Iniciar sesión». Actívalos en Ajustes → Notificaciones → OpenForti Bar.",
+                  systemImage: "bell.slash.fill")
+                .font(.caption).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+                .onAppear { notifier.refreshAuthorization() }
+        }
+        HStack {
+            Button("Probar aviso") {
+                Notifier.shared.post("OpenForti Bar", "Así se verán los avisos de la VPN.")
+            }
+            Button("Ajustes de notificaciones…") {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+            }
+        }
+        .controlSize(.small)
+        HStack {
+            Button("Abrir historial") { History.open() }
+            Button { NSWorkspace.shared.activateFileViewerSelecting([History.file]) } label: { Image(systemName: "folder") }
+                .help("Mostrar en Finder")
+            Text("Todo lo que pasa con la VPN, con fecha y hora, en ~/.openforti/logs.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .controlSize(.small)
+
+        Divider()
         Text("Actualizaciones").font(.subheadline.bold())
         updateRow
         Toggle("Buscar actualizaciones al abrir el panel", isOn: $autoCheckUpdates)
@@ -1157,6 +1314,7 @@ struct SettingsView: View {
         Text("Suspensión y cortes").font(.subheadline.bold())
         Toggle("Reconectar automáticamente si la conexión se corta", isOn: $autoReconnect)
         Toggle("Evitar que la Mac se suspenda sola mientras está conectada", isOn: $preventSleep)
+        Toggle("Si la sesión expira, abrir el inicio de sesión automáticamente", isOn: $loginOnExpiry)
         Text("La VPN no puede seguir abierta mientras la Mac está suspendida (tampoco al cerrar la tapa). Al despertar se reconecta sola; si tu sesión de Microsoft sigue abierta en el navegador, normalmente el login se completa sin pedirte nada.")
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -1267,7 +1425,7 @@ struct SettingsView: View {
                 GridRow {
                     Text("Perfil").foregroundStyle(.secondary)
                     Picker("", selection: $browserProfile) {
-                        Text("El último que usaste").tag("")
+                        Text("El último perfil que usaste en \(current.title)").tag("")
                         if !profiles.isEmpty { Divider() }
                         ForEach(profiles) { Text($0.name).tag($0.id) }
                         if !browserProfile.isEmpty && !profiles.contains(where: { $0.id == browserProfile }) {
@@ -1278,7 +1436,24 @@ struct SettingsView: View {
                     .frame(maxWidth: 240, alignment: .leading)
                 }
             }
+            if let profile = vpn.selected {
+                GridRow {
+                    Text("Cuenta").foregroundStyle(.secondary)
+                    TextField("tu.correo@empresa.com", text: hintBinding(profile.id))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 240)
+                        .help("Correo de Microsoft con el que entrar en \(profile.name)")
+                }
+                GridRow {
+                    Text("")
+                    Text("Si tienes varias cuentas de Microsoft abiertas, entra directo con esta en vez de mostrarte la lista (para \(profile.name)).")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 240, alignment: .leading)
+                }
+            }
         }
+        Toggle("Cerrar la pestaña del login al terminar", isOn: $closeLoginTab)
         if current != .system {
             Toggle("Si \(current.title) no está abierto, preguntar antes de abrirlo", isOn: $browserAskIfClosed)
             if !current.supportsProfiles {
@@ -1545,6 +1720,49 @@ enum Browser: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Navegador que de verdad abre las páginas (el elegido, o el predeterminado del sistema).
+    static var effectiveBundleID: String? {
+        if let id = selected.bundleID, selected.appURL != nil { return id }
+        guard let probe = URL(string: "https://example.com"), let app = NSWorkspace.shared.urlForApplication(toOpen: probe) else { return nil }
+        return Bundle(url: app)?.bundleIdentifier
+    }
+
+    /// Cierra la pestaña de vuelta del login (127.0.0.1:8020) con AppleScript: una página no puede cerrar
+    /// una pestaña que no abrió ella misma. macOS pide permiso la primera vez («controlar Google Chrome»).
+    /// Firefox no lo permite; ahí la página queda con su aviso.
+    @MainActor static func closeLoginTab(after delay: TimeInterval) {
+        guard LoginPage.autoClose, let id = effectiveBundleID,
+              id != "org.mozilla.firefox",
+              !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else { return }
+        let prefix = "http://127.0.0.1:\(LoginRelay.publicPort)"
+        let script = """
+        tell application id "\(id)"
+          repeat with w in every window
+            try
+              set n to count of tabs of w
+              repeat with i from n to 1 by -1
+                if (URL of tab i of w) starts with "\(prefix)" then close tab i of w
+              end repeat
+            end try
+          end repeat
+        end tell
+        """
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.3) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", script]
+            process.standardOutput = FileHandle.nullDevice
+            let stderr = Pipe()
+            process.standardError = stderr
+            process.terminationHandler = { p in
+                guard p.terminationStatus != 0 else { return }
+                let message = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                Task { @MainActor in History.event("no se pudo cerrar la pestaña del login: \(message.trimmingCharacters(in: .whitespacesAndNewlines))") }
+            }
+            try? process.run()
+        }
+    }
+
     /// Abre la URL de login respetando la opción "si no está abierto": abrirlo directamente o preguntar antes.
     @MainActor static func openLogin(_ url: URL) {
         let browser = selected
@@ -1565,6 +1783,422 @@ enum Browser: String, CaseIterable, Identifiable {
             default: break // Se puede reabrir con «Abrir de nuevo» en el panel.
             }
         }
+    }
+}
+
+// MARK: - Notificaciones
+
+/// Avisos del sistema cuando algo falla (o la sesión expira) aunque el panel esté cerrado.
+@MainActor
+final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    static let shared = Notifier()
+    /// macOS permite los avisos de la app. Si no, se usa `display notification` (sin botón) como respaldo.
+    @Published private(set) var authorized = true
+    nonisolated static let loginCategory = "openfortibar.login"
+    nonisolated static let loginAction = "openfortibar.login.action"
+    /// Pulsar «Iniciar sesión» en el aviso de sesión expirada.
+    var onLogin: (() -> Void)?
+    /// Pulsar el aviso: abre el panel.
+    var onOpen: (() -> Void)?
+
+    static var enabled: Bool { UserDefaults.standard.object(forKey: "notifyErrors") as? Bool ?? true }
+
+    func setup() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let login = UNNotificationAction(identifier: Self.loginAction, title: "Iniciar sesión", options: [.foreground])
+        center.setNotificationCategories([UNNotificationCategory(identifier: Self.loginCategory, actions: [login], intentIdentifiers: [])])
+        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+            let detail = error.map { " (\($0.localizedDescription))" } ?? ""
+            Task { @MainActor in
+                Notifier.shared.authorized = granted
+                History.event("notificaciones \(granted ? "permitidas" : "no permitidas por macOS")\(detail)")
+            }
+        }
+    }
+
+    /// Un solo aviso a la vez: cada uno reemplaza al anterior para no acumularlos.
+    func post(_ title: String, _ body: String, login: Bool = false) {
+        History.event("aviso: \(title) — \(body)")
+        guard Self.enabled else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        if login { content.categoryIdentifier = Self.loginCategory }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "openfortibar.status", content: content, trigger: nil)) { error in
+            guard error != nil else { return }
+            Task { @MainActor in Notifier.shared.authorized = false; Notifier.fallback(title, body) }
+        }
+    }
+
+    /// Respaldo cuando macOS no deja avisar a la app: notificación de AppleScript (sin botones).
+    private static func fallback(_ title: String, _ body: String) {
+        let quote = { (s: String) in "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", "display notification \(quote(body)) with title \(quote(title)) subtitle \"OpenForti Bar\" sound name \"Funk\""]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+    }
+
+    /// Vuelve a consultar el permiso (por si se activó en Ajustes).
+    func refreshAuthorization() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let ok = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            Task { @MainActor in Notifier.shared.authorized = ok }
+        }
+    }
+
+    func clear() {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["openfortibar.status"])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let login = response.actionIdentifier == Self.loginAction
+            || (response.actionIdentifier == UNNotificationDefaultActionIdentifier
+                && response.notification.request.content.categoryIdentifier == Self.loginCategory)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { login ? self.onLogin?() : self.onOpen?() }
+        }
+        completionHandler()
+    }
+}
+
+// MARK: - Historial (~/.openforti/logs)
+
+/// El log del helper se vacía en cada conexión; aquí se guarda todo, con fecha y hora, para poder revisar
+/// después los errores (~/.openforti/logs/historial.log, rota a historial.1.log al pasar de 5 MB).
+@MainActor
+enum History {
+    static let dir = ConfigDir.root.appendingPathComponent("logs", isDirectory: true)
+    static let file = dir.appendingPathComponent("historial.log")
+    private static let maxSize = 5_000_000
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f
+    }()
+
+    static func event(_ text: String) { append(["[app] \(text)"]) }
+
+    /// Abre el historial en la app de texto predeterminada (Consola/TextEdit).
+    static func open() {
+        if !FileManager.default.fileExists(atPath: file.path) { event("historial creado") }
+        NSWorkspace.shared.open(file)
+    }
+
+    /// Líneas nuevas del log de openfortivpn (sin la lista de rutas, que no aporta).
+    static func vpn(_ lines: [Substring]) {
+        append(lines.filter { !$0.hasPrefix("add net ") && !$0.hasPrefix("add host ") && !$0.isEmpty }.map(String.init))
+    }
+
+    static func separator(_ text: String) { append(["", "──────── \(text) ────────"]) }
+
+    private static func append(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        if let size = (try? fm.attributesOfItem(atPath: file.path))?[.size] as? Int, size > maxSize {
+            let old = dir.appendingPathComponent("historial.1.log")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: file, to: old)
+        }
+        let stamp = formatter.string(from: Date())
+        let text = lines.map { $0.isEmpty || $0.hasPrefix("────") ? $0 : "[\(stamp)] \($0)" }.joined(separator: "\n") + "\n"
+        if let handle = try? FileHandle(forWritingTo: file) {
+            handle.seekToEndOfFile()
+            handle.write(Data(text.utf8))
+            try? handle.close()
+        } else {
+            try? Data(text.utf8).write(to: file)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+    }
+}
+
+// MARK: - Cuenta de Microsoft para el login (login_hint)
+
+/// Correo con el que entrar en cada conexión. Microsoft lo usa para ir directo a esa cuenta en lugar de
+/// mostrar la lista de cuentas abiertas en el navegador. Se guarda como JSON {perfil: correo} en "loginHints".
+@MainActor
+enum LoginHint {
+    static func get(_ profile: String?) -> String {
+        guard let profile else { return "" }
+        return AppIcon.decode(UserDefaults.standard.string(forKey: "loginHints") ?? "{}")[profile] ?? ""
+    }
+
+    static func set(_ email: String, for profile: String) {
+        var map = AppIcon.decode(UserDefaults.standard.string(forKey: "loginHints") ?? "{}")
+        let email = email.trimmingCharacters(in: .whitespaces)
+        map[profile] = email.isEmpty ? nil : email
+        UserDefaults.standard.set(AppIcon.encode(map), forKey: "loginHints")
+    }
+
+    /// La URL de login del gateway (…/remote/saml/start) solo responde con un script que redirige a Microsoft.
+    /// Se lee esa redirección y se le agrega `login_hint`. Si algo falla, se abre la URL original.
+    static func resolve(_ url: URL, profile: String?) async -> URL {
+        let email = get(profile)
+        guard !email.isEmpty else { return url }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpShouldHandleCookies = false
+        guard let (data, _) = try? await URLSession.shared.data(for: request),
+              let html = String(data: data, encoding: .utf8),
+              let start = html.range(of: "window.location='") ?? html.range(of: "window.location=\""),
+              let end = html[start.upperBound...].firstIndex(where: { $0 == "'" || $0 == "\"" }),
+              var components = URLComponents(string: String(html[start.upperBound..<end])),
+              let host = components.host, host.hasSuffix("microsoftonline.com") || host.hasSuffix("microsoft.com")
+        else {
+            History.event("no se pudo preparar el login con la cuenta \(email); se abre la página normal")
+            return url
+        }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~@")
+        let value = email.addingPercentEncoding(withAllowedCharacters: allowed) ?? email
+        components.percentEncodedQuery = (components.percentEncodedQuery.map { $0 + "&" } ?? "") + "login_hint=\(value)"
+        return components.url ?? url
+    }
+}
+
+// MARK: - Página de vuelta del login (127.0.0.1:8020)
+
+/// Microsoft devuelve el navegador a http://127.0.0.1:8020/?id=… La app atiende ese puerto, le pasa el id a
+/// openfortivpn (que escucha en `helperPort`) y muestra su propia página. Luego cierra esa pestaña.
+@MainActor
+final class LoginRelay {
+    static let shared = LoginRelay()
+    static let publicPort: UInt16 = 8020
+    static let helperPort: UInt16 = 18020
+    private var listener: NWListener?
+    /// Solo para QA: no se apaga solo al ver la VPN conectada.
+    var keepAlive = false
+
+    var isRunning: Bool { listener != nil && !keepAlive }
+
+    /// Empieza a escuchar; `ready` dice si se pudo (si no, openfortivpn usará el 8020 como siempre).
+    func start(_ ready: @escaping @MainActor (Bool) -> Void) {
+        if listener != nil { return ready(true) }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.publicPort)!)
+        guard let listener = try? NWListener(using: params) else { return ready(false) }
+        var answered = false
+        let answer: @MainActor (Bool) -> Void = { ok in
+            guard !answered else { return }
+            answered = true
+            ready(ok)
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            MainActor.assumeIsolated {
+                switch state {
+                case .ready: answer(true)
+                case .failed(let error), .waiting(let error):
+                    History.event("no se pudo escuchar en 127.0.0.1:\(Self.publicPort): \(error)")
+                    self?.stop()
+                    answer(false)
+                default: break
+                }
+            }
+        }
+        listener.newConnectionHandler = { connection in
+            MainActor.assumeIsolated { Self.serve(connection) }
+        }
+        self.listener = listener
+        listener.start(queue: .main)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { answer(listener.state == .ready) }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private static func serve(_ connection: NWConnection) {
+        connection.start(queue: .main)
+        read(connection, Data())
+    }
+
+    private static func read(_ connection: NWConnection, _ buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, done, error in
+            MainActor.assumeIsolated {
+                var buffer = buffer
+                if let data { buffer.append(data) }
+                let complete = buffer.range(of: Data("\r\n\r\n".utf8)) != nil
+                if !complete && !done && error == nil && buffer.count < 65536 { return read(connection, buffer) }
+                let firstLine = String(decoding: buffer.prefix { $0 != 13 && $0 != 10 }, as: UTF8.self)
+                let parts = firstLine.split(separator: " ")
+                let path = parts.count > 1 ? String(parts[1]) : "/"
+                if path.hasPrefix("/?") && path.contains("id=") {
+                    forward(path) { error in
+                        if let error { History.event("el login no llegó a openfortivpn: \(error)") }
+                        let shown = error.map { _ in "La VPN ya no estaba esperando este inicio de sesión (quizá se canceló o expiró)." }
+                        respond(connection, status: "200 OK", html: LoginPage.html(error: shown))
+                        if error == nil { Browser.closeLoginTab(after: LoginPage.closeDelay) }
+                    }
+                } else if path.hasPrefix("/favicon") {
+                    respond(connection, status: "404 Not Found", html: "")
+                } else {
+                    respond(connection, status: "200 OK", html: LoginPage.html(error: "Esta página solo se usa al volver del inicio de sesión."))
+                }
+            }
+        }
+    }
+
+    private static func respond(_ connection: NWConnection, status: String, html: String) {
+        let body = Data(html.utf8)
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    /// Reenvía `GET <path>` a openfortivpn y devuelve nil si respondió 200.
+    private static func forward(_ path: String, completion: @escaping @MainActor (String?) -> Void) {
+        let connection = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: helperPort)!, using: .tcp)
+        var finished = false
+        let finish: @MainActor (String?) -> Void = { error in
+            guard !finished else { return }
+            finished = true
+            connection.cancel()
+            completion(error)
+        }
+        var response = Data()
+        func receive() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, done, error in
+                MainActor.assumeIsolated {
+                    if let data { response.append(data) }
+                    if done || error != nil || response.range(of: Data("</html>".utf8)) != nil {
+                        let line = String(decoding: response.prefix { $0 != 13 && $0 != 10 }, as: UTF8.self)
+                        finish(line.contains(" 200") ? nil : (line.isEmpty ? "openfortivpn no respondió" : line))
+                    } else {
+                        receive()
+                    }
+                }
+            }
+        }
+        connection.stateUpdateHandler = { state in
+            MainActor.assumeIsolated {
+                switch state {
+                case .ready:
+                    let request = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(helperPort)\r\nConnection: close\r\n\r\n"
+                    connection.send(content: Data(request.utf8), completion: .contentProcessed { _ in })
+                    receive()
+                case .failed(let error), .waiting(let error):
+                    finish("no se pudo contactar a openfortivpn (\(error.localizedDescription))")
+                default: break
+                }
+            }
+        }
+        connection.start(queue: .main)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { finish("openfortivpn tardó demasiado en responder") }
+    }
+}
+
+/// Página que ve el usuario al terminar el login en el navegador.
+@MainActor
+enum LoginPage {
+    static let closeDelay: TimeInterval = 3
+    static var autoClose: Bool { UserDefaults.standard.object(forKey: "closeLoginTab") as? Bool ?? true }
+
+    /// Ícono actual de la app (el de la conexión elegida), en PNG pequeño para incrustarlo.
+    private static var logo: String {
+        let icon = AppIcon.resolve(app: UserDefaults.standard.string(forKey: "icon") ?? AppIcon.shield.rawValue,
+                                   profileIcons: UserDefaults.standard.string(forKey: "profileIcons") ?? "{}",
+                                   profile: UserDefaults.standard.string(forKey: "profile"))
+        guard let image = icon.image ?? AppIcon.shield.image else { return "" }
+        let size = 96
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else { return "" }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        image.draw(in: NSRect(x: 0, y: 0, width: size, height: size))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]) else { return "" }
+        return "data:image/png;base64," + png.base64EncodedString()
+    }
+
+    private static func escape(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    static func html(error: String?) -> String {
+        let ok = error == nil
+        let seconds = Int(closeDelay)
+        let accent = ok ? "#34c759" : "#ff3b30"
+        let glyph = ok ? "<path d=\"M14 27l8 8 16-17\"/>" : "<path d=\"M17 17l18 18M35 17L17 35\"/>"
+        let title = ok ? "¡Listo, iniciaste sesión!" : "No se pudo completar el inicio de sesión"
+        let text = ok ? "OpenForti Bar está conectando la VPN. Ya puedes volver a lo que estabas haciendo."
+                      : escape(error ?? "") + "<br>Vuelve a OpenForti Bar y pulsa Conectar de nuevo."
+        let footer: String
+        if ok && autoClose {
+            footer = """
+            <div class="bar"><i></i></div>
+            <small id="msg">Esta pestaña se cerrará en <b id="s">\(seconds)</b> s</small>
+            """
+        } else {
+            footer = "<div class=\"sp\"></div><small id=\"msg\">Ya puedes cerrar esta pestaña.</small>"
+        }
+        let logo = self.logo
+        return """
+        <!DOCTYPE html>
+        <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>\(ok ? "Sesión iniciada" : "Error") · OpenForti Bar</title>
+        \(logo.isEmpty ? "" : "<link rel=\"icon\" href=\"\(logo)\">")
+        <style>
+        :root{color-scheme:light dark;--bg:#f2f2f7;--card:rgba(255,255,255,.82);--text:#1d1d1f;--muted:#6e6e73;--track:#e5e5ea;--accent:\(accent)}
+        @media (prefers-color-scheme:dark){:root{--bg:#0b0b0d;--card:rgba(32,32,36,.82);--text:#f5f5f7;--muted:#98989d;--track:#38383c}}
+        *{box-sizing:border-box}
+        body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);
+          font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;overflow:hidden}
+        .glow{position:fixed;inset:-30%;background:radial-gradient(circle at 50% 42%,color-mix(in srgb,var(--accent) 28%,transparent),transparent 45%);
+          animation:breathe 4s ease-in-out infinite;pointer-events:none}
+        .card{position:relative;width:min(440px,90vw);padding:44px 38px 30px;background:var(--card);border-radius:26px;text-align:center;
+          backdrop-filter:blur(30px);-webkit-backdrop-filter:blur(30px);border:1px solid color-mix(in srgb,var(--text) 8%,transparent);
+          box-shadow:0 30px 80px rgba(0,0,0,.18);animation:pop .6s cubic-bezier(.2,.9,.3,1.25) both}
+        .badge{position:relative;width:92px;height:92px;margin:0 auto 22px;border-radius:50%;background:var(--accent);display:grid;place-items:center;
+          box-shadow:0 10px 30px color-mix(in srgb,var(--accent) 45%,transparent);animation:ring 2.2s ease-out .7s infinite}
+        .badge svg{width:48px;height:48px}
+        .badge path{fill:none;stroke:#fff;stroke-width:6;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:60;stroke-dashoffset:60;
+          animation:draw .55s .35s ease-out forwards}
+        h1{font-size:23px;line-height:1.25;margin:0 0 8px;font-weight:700;letter-spacing:-.01em}
+        p{margin:0 auto;color:var(--muted);max-width:330px}
+        .bar{height:5px;border-radius:3px;background:var(--track);margin:28px 0 12px;overflow:hidden}
+        .bar i{display:block;height:100%;border-radius:3px;background:var(--accent);transform-origin:left;animation:shrink \(seconds)s linear forwards}
+        .sp{height:26px}
+        small{color:var(--muted);font-size:12.5px}
+        .brand{display:flex;gap:8px;align-items:center;justify-content:center;margin-top:24px;padding-top:18px;font-size:12.5px;color:var(--muted);
+          border-top:1px solid color-mix(in srgb,var(--text) 8%,transparent)}
+        .brand img{width:20px;height:20px;border-radius:5px}
+        button{margin-top:14px;border:0;border-radius:10px;padding:8px 18px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;
+          color:var(--text);background:var(--track)}
+        button:hover{filter:brightness(.95)}
+        @keyframes draw{to{stroke-dashoffset:0}}
+        @keyframes pop{from{opacity:0;transform:scale(.92) translateY(14px)}}
+        @keyframes ring{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 50%,transparent)}100%{box-shadow:0 0 0 26px transparent}}
+        @keyframes shrink{to{transform:scaleX(0)}}
+        @keyframes breathe{50%{opacity:.6;transform:scale(1.05)}}
+        </style></head><body>
+        <div class="glow"></div>
+        <main class="card">
+          <div class="badge"><svg viewBox="0 0 52 52">\(glyph)</svg></div>
+          <h1>\(title)</h1>
+          <p>\(text)</p>
+          \(footer)
+          <br><button onclick="closeTab()">Cerrar pestaña</button>
+          <div class="brand">\(logo.isEmpty ? "" : "<img src=\"\(logo)\" alt=\"\">")OpenForti Bar</div>
+        </main>
+        <script>
+        function closeTab(){window.close();setTimeout(function(){var m=document.getElementById('msg');if(m)m.textContent='Ya puedes cerrar esta pestaña.';var b=document.querySelector('.bar');if(b)b.style.visibility='hidden'},400)}
+        \(ok && autoClose ? "var n=\(seconds);var t=setInterval(function(){n--;var s=document.getElementById('s');if(n>0){if(s)s.textContent=n}else{clearInterval(t);closeTab()}},1000);" : "")
+        </script>
+        </body></html>
+        """
     }
 }
 
@@ -1730,8 +2364,15 @@ struct PanelView: View {
             EmptyView()
         }
         if let error = vpn.lastError {
-            Label(error, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(.red)
+            HStack(alignment: .firstTextBaseline) {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Historial") { History.open() }
+                    .controlSize(.small)
+                    .help("Ver el historial de conexiones y errores")
+            }
         }
         if let at = vpn.reconnectAt {
             HStack {
@@ -1755,7 +2396,9 @@ struct PanelView: View {
         switch vpn.displayState {
         case .disconnected:
             Button { vpn.connect() } label: {
-                Label("Conectar", systemImage: "power").frame(maxWidth: .infinity)
+                Label(vpn.sessionExpired ? "Iniciar sesión" : "Conectar",
+                      systemImage: vpn.sessionExpired ? "person.badge.key.fill" : "power")
+                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
@@ -1800,6 +2443,8 @@ struct PanelView: View {
                     NSPasteboard.general.setString(vpn.logTail, forType: .string)
                 }
                 Button("Abrir archivo") { NSWorkspace.shared.open(vpn.logURL) }
+                Button("Historial") { History.open() }
+                    .help("Todas las conexiones anteriores, con fecha y hora (~/.openforti/logs)")
                 Spacer()
             }
             .controlSize(.small)
@@ -2105,6 +2750,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         refreshIcon()
         notch = NotchOverlay(vpn: vpn)
+        Notifier.shared.onLogin = { [weak self] in self?.vpn.connect() }
+        Notifier.shared.onOpen = { [weak self] in self?.showPanel() }
+        Notifier.shared.setup()
         cancellable = vpn.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.refreshIcon() }
         }
@@ -2116,6 +2764,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // QA: OPENFORTIBAR_OPEN=1 abre el panel al iniciar (para capturas automáticas).
         if ProcessInfo.processInfo.environment["OPENFORTIBAR_OPEN"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.toggle() }
+        }
+        // QA: OPENFORTIBAR_QA_RELAY=1 atiende 127.0.0.1:8020 como al iniciar sesión (para probar la página).
+        if ProcessInfo.processInfo.environment["OPENFORTIBAR_QA_RELAY"] == "1" {
+            LoginRelay.shared.keepAlive = true
+            LoginRelay.shared.start { print("RELAY \($0 ? "listo" : "falló")"); fflush(stdout) }
         }
         // QA: OPENFORTIBAR_QA_BACKUP=1 crea un backup, lo restaura, imprime el resultado y sale.
         if ProcessInfo.processInfo.environment["OPENFORTIBAR_QA_BACKUP"] == "1" {
@@ -2177,6 +2830,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
+    }
+
+    func showPanel() {
+        guard let button = statusItem?.button, !popover.isShown else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
     func popoverDidClose(_ notification: Notification) {

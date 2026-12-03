@@ -18,6 +18,8 @@
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>OpenForti Bar cierra la pestaña del inicio de sesión de la VPN cuando terminas de iniciar sesión.</string>
 	<key>LSUIElement</key>
 	<true/>
 </dict>

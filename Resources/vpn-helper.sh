@@ -2,7 +2,9 @@
 # Helper root de OpenForti Bar. Se instala en /Library/PrivilegedHelperTools/openfortibar (todo root:wheel)
 # y se invoca sin contraseña con "sudo -n" gracias a /etc/sudoers.d/openfortibar.
 #
-# Uso: vpn-helper start <perfil>   conecta profiles/<perfil>.conf (login SSO en el navegador)
+# Uso: vpn-helper start <perfil> [puerto]   conecta profiles/<perfil>.conf (login SSO en el navegador). El
+#                                  login vuelve a 127.0.0.1:8020; si la app atiende ese puerto (para mostrar su
+#                                  propia página), openfortivpn escucha en [puerto] y la app le reenvía el login
 #      vpn-helper stop             cierra cualquier openfortivpn en curso (y cierra la sesión en el servidor)
 #      vpn-helper suspend          antes de suspender: corta el túnel SIN cerrar la sesión en el servidor
 #      vpn-helper resume           al despertar: reconecta con la sesión guardada, sin volver a iniciar sesión
@@ -132,7 +134,7 @@ vpn_nameservers() {
 }
 
 run_tunnel() {
-  local conf=$1 mode=$2
+  local conf=$1 mode=$2 saml_port=${3:-8020}
   trap '' HUP
   dns_clear
   clear_gateway_route $conf
@@ -144,7 +146,7 @@ run_tunnel() {
     print "INFO:   Reconectando con la sesión guardada (sin volver a iniciar sesión)…" >> $LOG
     $OPENFORTIVPN -c $conf ${tmpdir:+--ca-file=$tmpdir/ca.pem} -v --cookie-on-stdin < $SESSION > >(filter_log) 2>&1 &
   else
-    $OPENFORTIVPN -c $conf ${tmpdir:+--ca-file=$tmpdir/ca.pem} -v --saml-login < /dev/null > >(filter_log) 2>&1 &
+    $OPENFORTIVPN -c $conf ${tmpdir:+--ca-file=$tmpdir/ca.pem} -v --saml-login=$saml_port < /dev/null > >(filter_log) 2>&1 &
   fi
   local pid=$!
   trap 'kill -TERM $pid 2>/dev/null' TERM INT
@@ -164,9 +166,16 @@ run_tunnel() {
   sleep 0.3   # deja que filter_log termine de escribir
   [[ $tmpdir == /tmp/openfortibar.* ]] && rm -rf $tmpdir
   dns_clear
-  # Si el servidor cerró o rechazó la sesión, ya no sirve para reconectar.
-  if [[ ! -f $SUSPENDED ]] && tail -n +$(( mark + 1 )) $LOG | grep -q -E "Logged out\.|Could not authenticate"; then
-    rm -f $SESSION
+  # Si el servidor cerró o rechazó la sesión, ya no sirve para reconectar. Al reanudar, si llegó al gateway
+  # pero el túnel no se levantó, es que la sesión ya no vale (la red funcionaba). La app ve la línea
+  # «La sesión expiró» y pide iniciar sesión en vez de seguir reintentando con una sesión muerta.
+  local out=$(tail -n +$(( mark + 1 )) $LOG)
+  if [[ ! -f $SUSPENDED && -f $SESSION ]]; then
+    if [[ $out == *"Logged out."* || $out == *"Could not authenticate"* ]] ||
+       [[ $mode == resume && $out == *"Connected to gateway."* && $out != *"Tunnel is up and running"* ]]; then
+      rm -f $SESSION
+      [[ $mode == resume ]] && print "INFO:   La sesión expiró en el servidor; hay que iniciar sesión de nuevo." >> $LOG
+    fi
   fi
   if [[ -f $SUSPENDED ]]; then
     print "INFO:   Túnel en pausa por suspensión; la sesión se mantiene para reconectar al despertar." >> $LOG
@@ -222,10 +231,15 @@ case $1 in
       print -u2 "Ya hay una VPN activa."
       exit 1
     fi
+    port=${3:-8020}
+    if [[ ! $port =~ '^[0-9]+$' ]] || (( port < 1024 || port > 65535 )); then
+      print -u2 "Puerto no válido: $port"
+      exit 2
+    fi
     rm -f $SESSION $SUSPENDED
     print -r -- $profile > $PROFILE_FILE
     : > $LOG
-    run_tunnel $BASE/profiles/$profile.conf saml </dev/null >/dev/null 2>&1 &!
+    run_tunnel $BASE/profiles/$profile.conf saml $port </dev/null >/dev/null 2>&1 &!
     print $! > $PIDFILE   # $$ en el subshell sería el PID de este script, no el del túnel
     ;;
   stop)
@@ -261,7 +275,7 @@ case $1 in
     import_profiles
     ;;
   *)
-    print -u2 "Uso: vpn-helper start <perfil> | stop | suspend | resume | import"
+    print -u2 "Uso: vpn-helper start <perfil> [puerto] | stop | suspend | resume | import"
     exit 64
     ;;
 esac

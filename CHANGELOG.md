@@ -1,5 +1,21 @@
 # Cambios
 
+## [1.10.0] - 2026-12-03
+
+### Agregado
+- **Notificaciones de macOS** cuando algo falla aunque el panel esté cerrado: no se pudo conectar, se perdió la conexión, no logra reconectar (al tercer intento y al rendirse) y **sesión expirada**, con un botón **Iniciar sesión** en el mismo aviso. Si después vuelve a conectar, también avisa. Se activan en ⚙︎ → General → «Avisos y errores» (con **Probar aviso**).
+- **Historial de conexiones y errores** en `~/.openforti/logs/historial.log`, con fecha y hora. Antes el log se borraba en cada conexión y los errores se perdían. Se abre con **Historial** (junto al error en el panel, en Logs o en ⚙︎ → General).
+- **Cuenta de Microsoft por conexión** (⚙︎ → Conexión → Navegador para el login → «Cuenta»): el login va directo a ese correo en vez de mostrar la lista de cuentas abiertas en el navegador.
+- **Página nueva al terminar el login**, con animación y cuenta regresiva. La app atiende la vuelta del login (`127.0.0.1:8020`), se la pasa a openfortivpn y **cierra la pestaña de verdad** (AppleScript; macOS pide permiso la primera vez). Antes la página decía que se cerraba en 5 segundos pero los navegadores no lo permiten. Firefox no deja cerrarla desde fuera. Se puede desactivar con «Cerrar la pestaña del login al terminar».
+- Opción **«Si la sesión expira, abrir el inicio de sesión automáticamente»** (⚙︎ → Conexión, desactivada por defecto).
+
+### Corregido
+- **Sesión expirada sin cadena de errores**: si al reconectar el servidor ya no acepta la sesión, el helper lo detecta en el primer intento y la app deja de reintentar. El botón pasa a **Iniciar sesión**.
+- El selector de perfil del navegador dice «El último perfil que usaste en Google Chrome» en vez de «El último que usaste».
+
+### Nota
+- Pulsa **Actualizar componente** en el panel (Touch ID): el helper tiene la detección de sesión expirada y el puerto del login.
+
 ## [1.9.1] - 2026-11-30
 
 ### Corregido
