@@ -21,8 +21,8 @@ enum Helper {
 
     static var isInstalled: Bool { FileManager.default.isExecutableFile(atPath: executable.path) }
 
-    /// Ejecuta install-helper.sh como root pidiendo Touch ID (sudo con pam_tid) y, si la Mac no tiene huella
-    /// o no está activada para sudo, la contraseña de macOS en una ventana. Un solo aviso.
+    /// Ejecuta install-helper.sh como root pidiendo Touch ID (sudo con pam_tid) y, si la Mac no tiene huella,
+    /// no está activada para sudo o se cancela, la contraseña de macOS en una ventana. Un solo aviso.
     @MainActor static func applyProfiles(completion: @escaping @MainActor (String?) -> Void) {
         guard let script = Bundle.main.url(forResource: "install-helper", withExtension: "sh") else {
             return completion("no se encontró install-helper.sh")
@@ -40,35 +40,75 @@ enum Helper {
         return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
     }
 
-    /// sudo -A: pam_tid muestra la huella; si no hay, sudo pide la contraseña con un askpass (ventana de macOS).
-    /// Devuelve nil si salió bien, el error si falló, o .none (nil externo) si sudo no se pudo usar.
+    /// Estado compartido con el lector de stderr de sudo (corre en otro hilo).
+    private final class SudoState: @unchecked Sendable {
+        let lock = NSLock()
+        var output = ""
+        var prompts = 0
+        var cancelled = false
+    }
+
+    /// sudo sin -A: con askpass (-A) macOS se salta Touch ID y va directo a la contraseña. Con -S, pam_tid
+    /// muestra la huella; solo si se cancela o la Mac no tiene lector, sudo pide la contraseña: la app la
+    /// pregunta en una ventana y se la pasa por stdin. Devuelve nil si salió bien o el error si falló.
     private static func runWithTouchID(_ script: String) -> String?? {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("openfortibar-askpass-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let askpass = dir.appendingPathComponent("askpass")
-        let body = """
-        #!/bin/zsh
-        /usr/bin/osascript -e 'text returned of (display dialog "OpenForti Bar necesita tu contraseña de macOS para instalar el helper." default answer "" with hidden answer with title "OpenForti Bar" with icon caution buttons {"Cancelar", "Aceptar"} default button "Aceptar" cancel button "Cancelar")'
-        """
-        guard (try? body.write(to: askpass, atomically: true, encoding: .utf8)) != nil,
-              (try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: askpass.path)) != nil
-        else { return .some("no se pudo preparar la autorización") }
+        let marker = "[openfortibar-password]"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = ["-A", "-k", "-p", "", script, NSUserName()] + (touchIDAvailable ? ["--touchid"] : [])
-        var env = ProcessInfo.processInfo.environment
-        env["SUDO_ASKPASS"] = askpass.path
-        process.environment = env
-        let stderr = Pipe()
+        process.arguments = ["-k", "-S", "-p", marker, script, NSUserName()] + (touchIDAvailable ? ["--touchid"] : [])
+        let stdin = Pipe(), stderr = Pipe()
+        process.standardInput = stdin
         process.standardError = stderr
         process.standardOutput = FileHandle.nullDevice
+        let state = SudoState()
+        stderr.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { handle.readabilityHandler = nil; return }
+            state.lock.lock()
+            state.output += String(decoding: data, as: UTF8.self)
+            let asks = state.output.contains(marker)
+            if asks { state.output = state.output.replacingOccurrences(of: marker, with: "") }
+            let retry = state.prompts > 0
+            if asks { state.prompts += 1 }
+            state.lock.unlock()
+            guard asks else { return }
+            let password = DispatchQueue.main.sync { MainActor.assumeIsolated { askPassword(retry: retry) } }
+            if let password {
+                stdin.fileHandleForWriting.write(Data((password + "\n").utf8))
+            } else {
+                state.lock.lock(); state.cancelled = true; state.lock.unlock()
+                try? stdin.fileHandleForWriting.close() // sudo recibe EOF y termina sin contraseña
+            }
+        }
         guard (try? process.run()) != nil else { return .some("no se pudo ejecutar sudo") }
         process.waitUntilExit()
+        stderr.fileHandleForReading.readabilityHandler = nil
+        try? stdin.fileHandleForWriting.close()
         if process.terminationStatus == 0 { return .some(nil) }
-        let message = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return .some(message.contains("password") || message.isEmpty ? "cancelado" : message)
+        state.lock.lock(); defer { state.lock.unlock() }
+        if state.cancelled { return .some("cancelado") }
+        if state.output.contains("incorrect password") { return .some("contraseña incorrecta") }
+        let message = state.output.split(separator: "\n")
+            .filter { !$0.contains("Sorry, try again") && !$0.contains("password") }
+            .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return .some(message.isEmpty ? "cancelado" : message)
+    }
+
+    /// Ventana para la contraseña de macOS (solo si Touch ID no está disponible o se canceló).
+    @MainActor private static func askPassword(retry: Bool) -> String? {
+        let alert = NSAlert()
+        alert.messageText = retry ? "Contraseña incorrecta" : "OpenForti Bar necesita tu contraseña"
+        alert.informativeText = retry ? "Vuelve a escribir la contraseña de tu Mac."
+            : "Escribe la contraseña de tu Mac para instalar el componente de conexión."
+        alert.alertStyle = retry ? .critical : .warning
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "Contraseña"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Aceptar")
+        alert.addButton(withTitle: "Cancelar")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
     }
 
     /// Pide Touch ID (o la contraseña de tu Mac si no hay huella) y copia los perfiles con "vpn-helper import",
@@ -2343,7 +2383,7 @@ struct PanelView: View {
                     Spacer()
                 }
                 .controlSize(.small)
-                Text(ui.editError ? (ui.editMessage ?? "") : "macOS te pedirá tu contraseña.")
+                Text(ui.editError ? (ui.editMessage ?? "") : (Helper.touchIDAvailable ? "Se pedirá Touch ID (o tu contraseña si lo cancelas)." : "macOS te pedirá tu contraseña."))
                     .font(.caption)
                     .foregroundStyle(ui.editError ? .red : .secondary)
             }

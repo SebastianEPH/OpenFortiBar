@@ -1,5 +1,10 @@
 # Cambios
 
+## [1.10.1] - 2026-12-03
+
+### Corregido
+- **Actualizar el componente pide Touch ID de verdad.** Antes iba directo a la contraseña: la app usaba `sudo -A` (ventana de contraseña), y en ese modo macOS se salta Touch ID aunque esté activado para sudo. Ahora usa `sudo -S`: primero la huella, y la contraseña solo si la cancelas o la Mac no tiene lector.
+
 ## [1.10.0] - 2026-12-03
 
 ### Agregado
