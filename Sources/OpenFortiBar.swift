@@ -1866,9 +1866,19 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
         content.body = body
         content.sound = .default
         if login { content.categoryIdentifier = Self.loginCategory }
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "openfortibar.status", content: content, trigger: nil)) { error in
-            guard error != nil else { return }
-            Task { @MainActor in Notifier.shared.authorized = false; Notifier.fallback(title, body) }
+        // Sin permiso, macOS descarta el aviso sin dar error: se consulta antes y, si no hay, se usa el respaldo.
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            let ok = (settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional)
+                && settings.alertSetting != .disabled
+            Task { @MainActor in
+                Notifier.shared.authorized = ok
+                guard ok else { return Notifier.fallback(title, body) }
+                center.add(UNNotificationRequest(identifier: "openfortibar.status", content: content, trigger: nil)) { error in
+                    guard error != nil else { return }
+                    Task { @MainActor in Notifier.fallback(title, body) }
+                }
+            }
         }
     }
 

@@ -1,5 +1,10 @@
 # Cambios
 
+## [1.10.2] - 2026-12-03
+
+### Corregido
+- **«Probar aviso» y los avisos de error no salían** cuando macOS tiene bloqueadas las notificaciones de la app: macOS las descartaba sin dar error y no se usaba el respaldo. Ahora la app revisa el permiso antes de cada aviso y, si no lo tiene, avisa con una notificación de AppleScript.
+
 ## [1.10.1] - 2026-12-03
 
 ### Corregido
